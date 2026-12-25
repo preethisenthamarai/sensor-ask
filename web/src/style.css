@@ -1,0 +1,8 @@
+:root{color-scheme:light dark}
+body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:1rem}
+main{display:grid;gap:2rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));max-width:72rem;margin:auto}
+section{min-width:0}
+select,input,button{font:inherit;padding:.5rem}
+form{display:flex;gap:.5rem;margin-top:1rem}input{flex:1;min-width:0}
+.user{font-weight:600;margin-top:1rem}.assistant{white-space:pre-wrap;border-left:3px solid #0a8f76;padding-left:.8rem}
+pre{white-space:pre-wrap}
