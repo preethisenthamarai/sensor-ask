@@ -130,3 +130,14 @@ def test_security_events_endpoint_has_safe_summaries():
     assert response.status_code == 200
     body = response.get_json()
     assert set(body) == {"counts", "recent"}
+
+
+def test_stations_dashboard_summary():
+    client = app.test_client()
+    response = client.get("/api/stations")
+    assert response.status_code == 200
+    summaries = response.get_json()
+    assert {item["station"] for item in summaries} == {"north", "south", "east"}
+    for item in summaries:
+        assert set(item["latest"]) == {"temperature_c", "humidity_pct", "pm25", "battery_v"}
+        assert item["status"] in {"normal", "alert"}

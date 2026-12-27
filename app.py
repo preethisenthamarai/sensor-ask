@@ -260,6 +260,25 @@ def security_events_route():
     return jsonify({"counts": counts, "recent": list(security_events)[-20:]})
 
 
+@app.get("/api/stations")
+def stations_route():
+    summaries = []
+    for station in STATIONS:
+        values = {}
+        anomalies = {}
+        for metric in METRICS:
+            data = series(station, metric)
+            values[metric] = data[-1]["value"] if data else None
+            anomalies[metric] = mark_time_of_day_anomalies(data)[-1]["anomaly"] if data else False
+        status = "alert" if (values["battery_v"] is not None and values["battery_v"] < 11.8
+                             or values["pm25"] is not None and values["pm25"] > 55
+                             or anomalies["pm25"]) else "normal"
+        summaries.append({"station": station, "latest": values,
+                          "status": status, "anomalies": anomalies,
+                          "timestamp": series(station, "temperature_c")[-1]["ts"]})
+    return jsonify(summaries)
+
+
 @app.post("/api/ask")
 def ask_route():
     now = time.time()
