@@ -1,5 +1,14 @@
 """SensorAsk: ask plain-English questions about sensor data; an LLM agent answers using SQL."""
-import json, math, os, random, sqlite3, statistics, time
+import ipaddress
+import json
+import logging
+import math
+import os
+import random
+import sqlite3
+import statistics
+import time
+import re
 from datetime import datetime, timedelta
 import requests
 from flask import Flask, jsonify, request
@@ -13,6 +22,17 @@ TOOLS = [{"type": "function", "function": {
     "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}]
 METRICS = ["temperature_c", "humidity_pct", "pm25", "battery_v"]
 STATIONS = ["north", "south", "east"]
+MAX_SQL_LENGTH = 1000
+MAX_SQL_VALUE_LENGTH = 200
+ALLOWED_SQL_FUNCTIONS = {"count", "min", "max", "avg", "sum", "round", "abs", "length", "lower", "upper"}
+ALLOWED_SQL_COLUMNS = {"ts", "station", *METRICS}
+logger = logging.getLogger("sensorask")
+if not logger.handlers:
+    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+
+
+def log_event(event, **fields):
+    logger.info(json.dumps({"event": event, **fields}, sort_keys=True, default=str))
 
 
 def tool(name, description):
@@ -64,16 +84,42 @@ def seed(path=DB, days=14):
 
 def run_sql(query, path=DB):
     """Run a model-written query safely: read-only, SELECT only, time and row limits."""
+    if not isinstance(query, str) or not query.strip():
+        log_event("blocked_query", reason="empty")
+        return {"error": "Invalid SQL"}
+    if len(query) > MAX_SQL_LENGTH:
+        log_event("blocked_query", reason="query_too_long")
+        return {"error": "Invalid SQL"}
+    literals = re.findall(r"'(?:''|[^'])*'", query)
+    if any(len(literal) - 2 > MAX_SQL_VALUE_LENGTH for literal in literals):
+        log_event("blocked_query", reason="value_too_long")
+        return {"error": "Invalid SQL"}
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
-    con.set_authorizer(lambda action, *_: sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY)
+    allowed_actions = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
+
+    def authorize(action, arg1, arg2, *_):
+        if action not in allowed_actions:
+            log_event("blocked_query", reason="disallowed_action", action=action)
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_READ:
+            if arg1 != "readings" or (arg2 not in ALLOWED_SQL_COLUMNS and arg2 != ""):
+                log_event("blocked_query", reason="disallowed_table_or_column")
+                return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() not in ALLOWED_SQL_FUNCTIONS:
+            log_event("blocked_query", reason="disallowed_function")
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    con.set_authorizer(authorize)
     deadline = time.time() + 2
     con.set_progress_handler(lambda: time.time() > deadline, 1000)
     try:
         cur = con.execute(query)
         return {"columns": [c[0] for c in cur.description], "rows": cur.fetchmany(50)}
-    except (sqlite3.Error, sqlite3.Warning, TypeError) as e:
-        return {"error": str(e)}
+    except (sqlite3.Error, sqlite3.Warning, TypeError) as exc:
+        logger.exception("SQLite query failed")
+        log_event("blocked_query", reason="sqlite_error")
+        return {"error": "Invalid or blocked SQL"}
     finally:
         con.close()
 
@@ -87,10 +133,14 @@ def call_llm(messages):
 
 def ask(question, llm=call_llm, path=DB, history=()):
     """Agent loop: the model calls run_sql until it can answer (max 5 turns)."""
+    safe_history = []
+    for message in history:
+        if isinstance(message, dict) and message.get("role") == "user":
+            safe_history.append({"role": "user", "content": str(message.get("content", ""))[:1000]})
     messages = [
         {"role": "system", "content": "Answer questions about sensor data. Always use run_sql for numbers and never guess. "
          "Data is simulated, from 2026-12-01 to 2026-12-14. pm25 is in µg/m³. If the data cannot answer, say so."},
-        *history, {"role": "user", "content": question}]
+        *safe_history[-6:], {"role": "user", "content": question}]
     queries, chart = [], None
     for _ in range(5):
         msg = llm(messages)
@@ -104,13 +154,17 @@ def ask(question, llm=call_llm, path=DB, history=()):
                 args = json.loads(c["function"]["arguments"])
                 if name == "run_sql":
                     queries.append(args["query"])
+                    log_event("tool_call", tool=name)
                     result = run_sql(args["query"], path)
                 elif name == "find_anomalies":
+                    log_event("tool_call", tool=name)
                     result = find_anomalies(args["station"], args["metric"], path)
                 elif name == "show_chart":
+                    log_event("tool_call", tool=name)
                     series(args["station"], args["metric"], path)
                     chart, result = args, {"shown": True}
                 else:
+                    log_event("tool_call", tool="unknown")
                     result = {"error": "Unknown tool"}
             except (ValueError, KeyError, TypeError):
                 result = {"error": "Invalid tool arguments"}
@@ -120,6 +174,37 @@ def ask(question, llm=call_llm, path=DB, history=()):
 
 app = Flask(__name__, static_folder="web/dist", static_url_path="")
 hits = {}
+
+
+@app.after_request
+def security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    return response
+
+
+def client_ip():
+    remote = request.remote_addr or "unknown"
+    if os.getenv("RENDER") or os.getenv("RENDER_EXTERNAL_URL"):
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        candidates = [part.strip() for part in forwarded.split(",") if part.strip()]
+        if candidates:
+            try:
+                ipaddress.ip_address(candidates[-1])
+                return candidates[-1]
+            except ValueError:
+                pass
+    return remote
+
+
+def prune_hits(now):
+    for address in list(hits):
+        hits[address] = [t for t in hits[address] if now - t < 60]
+        if not hits[address]:
+            del hits[address]
 
 
 @app.get("/")
@@ -138,25 +223,35 @@ def series_route():
 @app.post("/api/ask")
 def ask_route():
     now = time.time()
-    recent = [t for t in hits.get(request.remote_addr, []) if now - t < 60]
+    prune_hits(now)
+    address = client_ip()
+    recent = hits.get(address, [])
     if len(recent) >= 10:
+        log_event("rate_limit_hit")
         return jsonify(error="Too many questions. Wait a minute and try again."), 429
-    hits[request.remote_addr] = recent + [now]
+    hits[address] = recent + [now]
     body = request.get_json(silent=True)
     body = body if isinstance(body, dict) else {}
     question = str(body.get("question", "")).strip()
     if not question or len(question) > 500:
         return jsonify(error="Type a question of up to 500 characters."), 400
     past = body.get("history")
-    history = [{"role": m["role"], "content": str(m.get("content", ""))[:1000]}
+    history = [{"role": "user", "content": str(m.get("content", ""))[:1000]}
                for m in (past if isinstance(past, list) else [])[-6:]
-               if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+               if isinstance(m, dict) and m.get("role") == "user"]
     try:
         return jsonify(ask(question, history=history))
     except KeyError:
+        log_event("error", kind="missing_api_key")
         return jsonify(error="Set LLM_API_KEY, then restart the app."), 500
-    except requests.RequestException as e:
-        return jsonify(error=f"The model request failed: {e}"), 502
+    except requests.RequestException:
+        logger.exception("Model request failed")
+        log_event("error", kind="model_request")
+        return jsonify(error="The model request is temporarily unavailable."), 502
+    except Exception:
+        logger.exception("Unexpected ask error")
+        log_event("error", kind="unexpected")
+        return jsonify(error="The request could not be completed."), 500
 
 
 if not os.path.exists(DB):
