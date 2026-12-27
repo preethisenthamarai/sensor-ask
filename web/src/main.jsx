@@ -12,13 +12,19 @@ function App() {
   const [chat, setChat] = useState([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [securityEvents, setSecurityEvents] = useState({ counts: {}, recent: [] });
 
   useEffect(() => {
     let current = true;
     fetch(`/api/series?${new URLSearchParams(view)}`)
-      .then(r => r.json()).then(d => current && setData(d)).catch(() => current && setData([]));
+      .then(r => r.json()).then(d => current && setData(Array.isArray(d) ? d : [])).catch(() => current && setData([]));
     return () => { current = false; };
   }, [view]);
+
+  useEffect(() => {
+    fetch("/api/security-events")
+      .then(r => r.json()).then(setSecurityEvents).catch(() => setSecurityEvents({ counts: {}, recent: [] }));
+  }, []);
 
   async function send(e) {
     e.preventDefault();
@@ -57,9 +63,21 @@ function App() {
             <XAxis dataKey="ts" tickFormatter={t => t.slice(5, 10)} minTickGap={30} />
             <YAxis domain={["auto", "auto"]} />
             <Tooltip contentStyle={{ color: "#000" }} />
-            <Line dataKey="value" stroke="#0a8f76" dot={false} isAnimationActive={false} />
+            <Line dataKey="value" stroke="#0a8f76"
+              dot={props => props.payload?.anomaly
+                ? <circle key={props.key} cx={props.cx} cy={props.cy} r={4} fill="#d84a4a" stroke="#fff" />
+                : <circle key={props.key} cx={props.cx} cy={props.cy} r={0} />}
+              isAnimationActive={false} />
           </LineChart>
         </ResponsiveContainer>
+      </section>
+      <section className="security-events">
+        <h2>Security events</h2>
+        <p>{Object.entries(securityEvents.counts).map(([name, count]) => `${name}: ${count}`).join(" · ") || "No recent events"}</p>
+        {securityEvents.recent.length > 0 && (
+          <ul>{securityEvents.recent.slice(-5).map((event, i) =>
+            <li key={i}>{event.event}{event.reason ? ` — ${event.reason}` : ""}</li>)}</ul>
+        )}
       </section>
       <section>
         <h2>Ask the data</h2>

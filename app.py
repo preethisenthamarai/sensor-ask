@@ -9,6 +9,7 @@ import sqlite3
 import statistics
 import time
 import re
+from collections import deque
 from datetime import datetime, timedelta
 import requests
 from flask import Flask, jsonify, request
@@ -29,10 +30,16 @@ ALLOWED_SQL_COLUMNS = {"ts", "station", *METRICS}
 logger = logging.getLogger("sensorask")
 if not logger.handlers:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+security_events = deque(maxlen=100)
 
 
 def log_event(event, **fields):
-    logger.info(json.dumps({"event": event, **fields}, sort_keys=True, default=str))
+    safe_fields = {key: fields[key] for key in ("reason", "action", "tool", "kind")
+                   if key in fields}
+    record = {"event": event, **safe_fields}
+    logger.info(json.dumps(record, sort_keys=True, default=str))
+    if event in {"blocked_query", "rate_limit_hit", "error"}:
+        security_events.append(record)
 
 
 def tool(name, description):
@@ -56,10 +63,34 @@ def series(station, metric, path=DB):
 
 def find_anomalies(station, metric, path=DB):
     data = series(station, metric, path)
-    mean = statistics.fmean(d["value"] for d in data)
-    sd = statistics.pstdev(d["value"] for d in data)
-    odd = [d for d in data if sd and abs(d["value"] - mean) > 2.5 * sd]
-    return {"mean": round(mean, 2), "count": len(odd), "examples": odd[:10]}
+    baseline = time_of_day_baseline(data)
+    odd = []
+    for reading in data:
+        hour = datetime.fromisoformat(reading["ts"]).hour
+        mean, sd = baseline[hour]
+        if sd and abs(reading["value"] - mean) > 2.5 * sd:
+            odd.append(reading)
+    return {"mean": round(statistics.fmean(d["value"] for d in data), 2),
+            "count": len(odd), "examples": odd[:10]}
+
+
+def time_of_day_baseline(data):
+    hourly = {}
+    for reading in data:
+        hourly.setdefault(datetime.fromisoformat(reading["ts"]).hour, []).append(reading["value"])
+    return {hour: (statistics.fmean(values), statistics.pstdev(values))
+            for hour, values in hourly.items()}
+
+
+def mark_time_of_day_anomalies(data):
+    baseline = time_of_day_baseline(data)
+    marked = []
+    for reading in data:
+        hour = datetime.fromisoformat(reading["ts"]).hour
+        mean, sd = baseline[hour]
+        marked.append({**reading,
+                       "anomaly": bool(sd and abs(reading["value"] - mean) > 2.5 * sd)})
+    return marked
 
 
 def seed(path=DB, days=14):
@@ -215,9 +246,18 @@ def home():
 @app.get("/api/series")
 def series_route():
     try:
-        return jsonify(series(request.args.get("station"), request.args.get("metric")))
+        data = series(request.args.get("station"), request.args.get("metric"))
+        return jsonify(mark_time_of_day_anomalies(data))
     except ValueError as e:
         return jsonify(error=str(e)), 400
+
+
+@app.get("/api/security-events")
+def security_events_route():
+    counts = {}
+    for event in security_events:
+        counts[event["event"]] = counts.get(event["event"], 0) + 1
+    return jsonify({"counts": counts, "recent": list(security_events)[-20:]})
 
 
 @app.post("/api/ask")

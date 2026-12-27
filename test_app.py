@@ -1,7 +1,8 @@
 import json
 import os
 import pytest
-from app import app, ask, find_anomalies, hits, run_sql, seed, series
+from app import (app, ask, find_anomalies, hits, mark_time_of_day_anomalies,
+                 run_sql, seed, series)
 
 
 @pytest.fixture
@@ -107,3 +108,25 @@ def test_proxy_address_not_trusted_from_client_ip_spoof(monkeypatch):
                            headers={"X-Forwarded-For": "203.0.113.10"},
                            environ_base={"REMOTE_ADDR": "10.0.0.1"})
     assert response.status_code in (500, 502)
+
+
+def test_time_of_day_anomaly_marking():
+    data = [{"ts": f"2026-12-{day:02d} 08:00:00", "value": 10}
+            for day in range(1, 15)]
+    data[-1]["value"] = 100
+    marked = mark_time_of_day_anomalies(data)
+    assert sum(reading["anomaly"] for reading in marked) == 1
+    assert marked[-1]["anomaly"] is True
+
+
+def test_find_anomalies_uses_hour_baseline(db):
+    result = find_anomalies("north", "temperature_c", db)
+    assert "count" in result and "examples" in result
+
+
+def test_security_events_endpoint_has_safe_summaries():
+    client = app.test_client()
+    response = client.get("/api/security-events")
+    assert response.status_code == 200
+    body = response.get_json()
+    assert set(body) == {"counts", "recent"}
