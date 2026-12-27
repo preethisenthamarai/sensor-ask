@@ -1,6 +1,13 @@
 """Score the real model on questions with known answers. Needs LLM_API_KEY."""
-import re, sqlite3, time
+import os
+import re
+import sqlite3
+import time
 from app import DB, ask
+
+if not os.getenv("LLM_API_KEY"):
+    print("SKIPPED: LLM_API_KEY is not set.")
+    raise SystemExit(0)
 
 CASES = [("Which station has the highest average PM2.5?", "SELECT station FROM readings GROUP BY station ORDER BY AVG(pm25) DESC LIMIT 1")]
 for s in ["north", "south", "east"]:
